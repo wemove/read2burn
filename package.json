@@ -14,7 +14,7 @@
     "i18n": "^0.15.1",
     "mv": "^2.1.1",
     "node-cron": "^4.2.1",
-    "rimraf": "^5.0.5",
+    "rimraf": "^6.1.4",
     "umzug": "^2.3.0"
   },
   "description": "A tool for communicating secret information.",
