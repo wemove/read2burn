@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { CryptorFactory, CryptorV2, CryptorV3 } = require('../routes');
+const { CryptorFactory, CryptorV2, CryptorV3 } = require('../lib/crypto');
 
 function flipSingleHexChar(hex) {
   if (!hex || hex.length < 1) {

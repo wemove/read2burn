@@ -1,83 +1,66 @@
 'use strict';
 
-const Bluebird = require('bluebird');
-const app = require('../app');
+// Removes duplicate keys (keeping one per key) and ensures the unique index on `key`.
+// Idempotent: on a clean DB it only re-asserts the index.
 
 function consumedRank(doc) {
-    return doc && doc.consumed === true ? 1 : 0;
+	return doc && doc.consumed === true ? 1 : 0;
 }
 
 function timestampValue(doc) {
-    return Number.isFinite(doc && doc.timestamp) ? doc.timestamp : 0;
+	return Number.isFinite(doc && doc.timestamp) ? doc.timestamp : 0;
 }
 
 function chooseEntryToKeep(entries) {
-    // Keep-policy for duplicate keys:
-    // 1) prefer unconsumed entries (still readable),
-    // 2) then keep the newest by timestamp,
-    // 3) then choose deterministically by _id.
-    const sorted = entries.slice().sort(function (a, b) {
-        const consumedDiff = consumedRank(a) - consumedRank(b);
-        if (consumedDiff !== 0) return consumedDiff;
+	// Keep-policy for duplicate keys:
+	// 1) prefer unconsumed entries (still readable),
+	// 2) then keep the newest by timestamp,
+	// 3) then choose deterministically by _id.
+	const sorted = entries.slice().sort(function (a, b) {
+		const consumedDiff = consumedRank(a) - consumedRank(b);
+		if (consumedDiff !== 0) return consumedDiff;
 
-        const timestampDiff = timestampValue(b) - timestampValue(a);
-        if (timestampDiff !== 0) return timestampDiff;
+		const timestampDiff = timestampValue(b) - timestampValue(a);
+		if (timestampDiff !== 0) return timestampDiff;
 
-        return String(a._id).localeCompare(String(b._id));
-    });
-    return sorted[0];
+		return String(a._id).localeCompare(String(b._id));
+	});
+	return sorted[0];
 }
 
 module.exports = {
-    up: function () {
-        return new Bluebird(function (resolve, reject) {
-            console.log('MIGRATION 03_dedupe_keys_and_enforce_unique_index.js: start deduping keys.');
-            const nedb = app.nedb;
+	up: async ({ db, logger }) => {
+		const docs = await db.findAsync({});
 
-            nedb.find({}, function (findErr, docs) {
-                if (findErr) return reject(findErr);
+		const entriesByKey = new Map();
+		for (const doc of docs) {
+			if (!doc || !doc.key) continue;
+			const group = entriesByKey.get(doc.key) || [];
+			group.push(doc);
+			entriesByKey.set(doc.key, group);
+		}
 
-                const entriesByKey = new Map();
-                docs.forEach(function (doc) {
-                    if (!doc || !doc.key) return;
-                    const groupedEntries = entriesByKey.get(doc.key) || [];
-                    groupedEntries.push(doc);
-                    entriesByKey.set(doc.key, groupedEntries);
-                });
+		const idsToRemove = [];
+		for (const entries of entriesByKey.values()) {
+			if (entries.length <= 1) continue;
+			const entryToKeep = chooseEntryToKeep(entries);
+			for (const entry of entries) {
+				if (entry._id !== entryToKeep._id) idsToRemove.push(entry._id);
+			}
+		}
 
-                const idsToRemove = [];
-                entriesByKey.forEach(function (entries, key) {
-                    if (entries.length <= 1) return;
-                    const entryToKeep = chooseEntryToKeep(entries);
-                    // Remove all siblings for this key, keep only the selected winner.
-                    entries.forEach(function (entry) {
-                        if (entry._id !== entryToKeep._id) {
-                            idsToRemove.push(entry._id);
-                        }
-                    });
-                    console.log(`Deduping key "${key}": keeping ${entryToKeep._id}, removing ${entries.length - 1}.`);
-                });
+		if (idsToRemove.length) {
+			const numRemoved = await db.removeAsync({ _id: { $in: idsToRemove } }, { multi: true });
+			logger.info('duplicate_entries_removed', { numRemoved });
+		} else {
+			logger.info('no_duplicate_entries');
+		}
 
-                const finalize = function () {
-                    // Re-ensure uniqueness after cleanup so future writes cannot recreate duplicates.
-                    nedb.ensureIndex({ fieldName: 'key', unique: true }, function (indexErr) {
-                        if (indexErr) return reject(indexErr);
-                        console.log('MIGRATION 03_dedupe_keys_and_enforce_unique_index.js: unique key index ensured.');
-                        resolve();
-                    });
-                };
+		// Re-ensure uniqueness after cleanup so future writes cannot recreate duplicates.
+		await db.ensureIndexAsync({ fieldName: 'key', unique: true });
+	},
 
-                if (!idsToRemove.length) {
-                    console.log('MIGRATION 03_dedupe_keys_and_enforce_unique_index.js: no duplicates found.');
-                    return finalize();
-                }
-
-                nedb.remove({ _id: { $in: idsToRemove } }, { multi: true }, function (removeErr, numRemoved) {
-                    if (removeErr) return reject(removeErr);
-                    console.log(`MIGRATION 03_dedupe_keys_and_enforce_unique_index.js: removed ${numRemoved} duplicate entries.`);
-                    return finalize();
-                });
-            });
-        });
-    }
+	down: async () => {
+		throw new Error('Migration 03 cannot be reverted.');
+	}
 };

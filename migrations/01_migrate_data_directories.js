@@ -1,81 +1,75 @@
 'use strict';
 
-var Bluebird = require('bluebird');
-var fs = require('extfs');
-var rimraf = require('rimraf');
-var path = require('path');
-var mv = require('mv');
-const dir = path.resolve(__dirname, '../data');
+// Pre-NeDB layout: long directory names under the data dir are shortened to 3 characters.
+// Idempotent: once shortened (or missing), nothing matches on the next run.
+
+const fs = require('node:fs/promises');
+const path = require('node:path');
+
+const SAFE_NAME = /^[A-Za-z0-9]+$/;
+
+async function listDirectory(dir) {
+	try {
+		return await fs.readdir(dir);
+	} catch (err) {
+		if (err.code === 'ENOENT') return []; // no data dir, nothing to migrate
+		throw err;
+	}
+}
+
+async function isEmptyDirectory(dir) {
+	return (await fs.readdir(dir)).length === 0;
+}
+
+async function statOrNull(p) {
+	try {
+		return await fs.stat(p);
+	} catch (err) {
+		if (err.code === 'ENOENT') return null;
+		throw err;
+	}
+}
 
 module.exports = {
-  up: function () {
-    return new Bluebird(function (resolve, reject) {
-      console.log("MIGRATION 01_migrate_data_directories.js: Migrating old long data directories to 3 character directories.");
-      // Describe how to achieve the task.
-      // rename data directories to the 3 characters
+	// Only the fixed legacy dir (<app>/data) is scanned, never the configured DB directory.
+	up: async ({ legacyDataDir: dataDir, logger }) => {
+		for (const name of await listDirectory(dataDir)) {
+			if (!SAFE_NAME.test(name)) continue;
+			const dir = path.join(dataDir, name);
+			const stat = await statOrNull(dir);
+			if (!stat || !stat.isDirectory()) continue;
 
-      fs.readdirSync(dir).forEach(it => {
-        const itsPath = path.resolve(dir, it);
-        const itsStat = fs.statSync(itsPath);
+			if (await isEmptyDirectory(dir)) {
+				await fs.rmdir(dir);
+				logger.info('migration_removed_empty_dir');
+				continue;
+			}
+			if (name.length <= 3) continue;
 
+			const target = path.join(dataDir, name.slice(0, 3));
+			const targetStat = await statOrNull(target);
+			if (!targetStat) {
+				await fs.rename(dir, target);
+				logger.info('migration_renamed_dir');
+				continue;
+			}
+			if (!targetStat.isDirectory()) {
+				logger.warn('migration_target_not_directory');
+				continue;
+			}
 
-        if (itsStat.isDirectory()) {
-          if (fs.isEmptySync(itsPath)) {
-            rimraf(itsPath, function () {
-              console.log('Removed empty directory:  ' + itsPath);
-            });
-          } else {
-            var lastPath = path.basename(itsPath);
-            if (lastPath.length > 3) {
-              var shortendPath = itsPath.replace(lastPath, lastPath.substr(0, 3));
-              if (fs.existsSync(shortendPath)) {
-                // Move all file to shortend path
-                fs.readdirSync(itsPath).forEach(it => {
-                  var srcPath = path.resolve(itsPath, it);
-                  var dstPath = path.join(shortendPath, path.basename(srcPath));
-                  if (fs.existsSync(dstPath)) {
-                    console.warn("File '" + dstPath + "' exists. Overwriting it!")
-                  }
-                  mv(srcPath, dstPath, function (err) {
-                    console.log('Moved file "' + srcPath + '" -> "' + dstPath + '"');
+			// Target already exists: move the files over, then drop the emptied source directory.
+			for (const file of await fs.readdir(dir)) {
+				const dst = path.join(target, file);
+				if (await statOrNull(dst)) logger.warn('migration_overwriting_file');
+				await fs.rename(path.join(dir, file), dst);
+			}
+			if (await isEmptyDirectory(dir)) await fs.rmdir(dir);
+			logger.info('migration_merged_dir');
+		}
+	},
 
-                    // done. it tried fs.rename first, and then falls back to
-                    // piping the source file to the dest file and then unlinking
-                    // the source file.
-                    if (err) console.log(err);
-                  });
-
-                });
-                if (fs.isEmptySync(itsPath)) {
-                  rimraf(itsPath, function () {
-                    console.log('Removed empty directory:  ' + itsPath);
-                  });
-                }
-              } else {
-                mv(itsPath, shortendPath, function (err) {
-                  // done. it tried fs.rename first, and then falls back to
-                  // piping the source file to the dest file and then unlinking
-                  // the source file.
-                  console.log('Moved directory "' + itsPath + '" -> "' + shortendPath + '"');
-                  if (err) console.log(err);
-                });
-              }
-
-            }
-          }
-        }
-      });
-      // Call resolve/reject at some point.
-      resolve();
-    });
-  },
-
-  down: function () {
-    return new Bluebird(function (resolve, reject) {
-      console.log("01_migrate_data_directories.js:down")
-      // Describe how to revert the task.
-      // Call resolve/reject at some point.
-      reject();
-    });
-  }
+	down: async () => {
+		throw new Error('Migration 01 cannot be reverted.');
+	}
 };

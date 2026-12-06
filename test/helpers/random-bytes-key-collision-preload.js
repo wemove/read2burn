@@ -12,7 +12,7 @@ crypto.randomBytes = function randomBytesWithForcedKeyCollision(size, ...rest) {
   }
 
   const stack = new Error().stack || '';
-  if (size === 8 && stack.includes('/routes/index.js')) {
+  if (size === 8 && stack.includes('/lib/crypto/cryptor.js')) {
     keyGenerationCalls += 1;
     if (keyGenerationCalls <= 2) return Buffer.from(firstKeyBytes);
     if (keyGenerationCalls === 3) return Buffer.from(retryKeyBytes);

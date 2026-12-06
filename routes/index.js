@@ -1,301 +1,100 @@
-const crypto = require('crypto');
-const BASE62 = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
-const base62 = require('base-x')(BASE62);
-const getApp = () => require('../app');
+'use strict';
 
-function buildShareUrl(req, id) {
-	const app = getApp();
-	const path = `?id=${id}`;
-	if (app.publicBaseUrl) {
-		return new URL(path, app.publicBaseUrl).toString();
+/**
+ * Thin HTTP layer: parse + validate the request, call the secrets service, render.
+ * All lifecycle logic (claim, decrypt, delete) lives in services/secrets.js; crypto lives
+ * in lib/crypto. Dependencies are injected by app.js, this module requires nothing back.
+ *
+ * Never log req.url / req.query / req.body / the id / the secret (AGENTS.md invariant 1).
+ */
+
+const { buildShareUrl } = require('../lib/share-url');
+
+const ERR_NO_SUCH_ENTRY = 'ERR_NO_SUCH_ENTRY';
+
+/** Returns the value only if it is a non-empty string (repeated params arrive as arrays). */
+function str(value) {
+	return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function createIndexHandler({ service, config, logger }) {
+	const maxSecretChars = config.maxSecretChars;
+
+	// Prefer the configured canonical base URL. Without it, fall back to the request
+	// (Host / X-Forwarded-*), which is spoofable; app.js warns about that at startup.
+	function shareBaseUrl(req) {
+		return config.publicBaseUrl || `${req.protocol}://${req.get('host')}/`;
 	}
-	return `${req.protocol}://${req.get('host')}/?id=${id}`;
-}
 
-function isDuplicateKeyError(err) {
-	if (!err) return false;
-	if (err.errorType === 'uniqueViolated') return true;
-	const message = String(err.message || '').toLowerCase();
-	return message.includes('unique') && message.includes('key');
-}
+	function render(res, { url = '', secret = false, error, found = false, id } = {}) {
+		return res.render('index', { url, secret, error, found, id });
+	}
 
-exports.index = function (req, res) {
-	try {
-		const app = getApp();
-		const nedb = app.nedb;
-		const ERR_NO_SUCH_ENTRY = 'ERR_NO_SUCH_ENTRY';
-		const MAX_SECRET_CHARS = app.maxSecretChars || 4000;
+	function renderNotFound(res) {
+		return render(res, { error: ERR_NO_SUCH_ENTRY });
+	}
 
-		let url = "";
-		let encrypted = "";
+	function invalidArgument(res) {
+		return res.status(422).send('Invalid argument.');
+	}
 
-		const cf = new CryptorFactory();
+	function serverError(res) {
+		return res.status(500).send('Unexpected server error.');
+	}
 
-		if (req.body.secret) {
-			if (req.body.secret.length > MAX_SECRET_CHARS) {
-				res.status(413);
-				return res.send('Argument too large.');
+	async function handleCreate(req, res, secret) {
+		if (secret.length > maxSecretChars) {
+			return res.status(413).send('Argument too large.');
+		}
+		const result = await service.createSecret(secret);
+		if (!result.ok) return serverError(res);
+		const url = buildShareUrl({ baseUrl: shareBaseUrl(req), id: result.id });
+		return render(res, { url, secret });
+	}
+
+	async function handleId(req, res, id) {
+		// Two-step reveal (invariant 3): only POST with `show` consumes. GET only checks
+		// existence, so link previewers and mail scanners can't burn the secret.
+		const reveal = req.method === 'POST' && req.body && req.body.show;
+		const result = reveal ? await service.reveal(id) : await service.exists(id);
+
+		if (result.error === 'INVALID_ID') return invalidArgument(res);
+		// Uniform failure (invariant 5): not found, already read and decrypt failure look the same.
+		if (!result.ok) return renderNotFound(res);
+		if (reveal) return render(res, { secret: result.secret, found: true });
+		return render(res, { found: true, id });
+	}
+
+	return async function index(req, res) {
+		// Every response may carry a secret or a share link: never cache.
+		res.set('Cache-Control', 'no-store');
+		try {
+			const body = req.body || {};
+			const query = req.query || {};
+
+			if (body.secret !== undefined) {
+				const secret = str(body.secret);
+				if (secret === undefined) {
+					// Empty textarea: show the blank form as before; anything else is malformed.
+					return body.secret === '' ? render(res) : invalidArgument(res);
+				}
+				return await handleCreate(req, res, secret);
 			}
-			const cryptor = cf.createCurrent();
-			const secret = req.body.secret;
-			const MAX_INSERT_RETRIES = 10;
 
-			const insertSecretWithRetry = function (attempt) {
-				const key = cryptor.createKey();
-				const timestamp = new Date().getTime();
-				const encrypted = cryptor.encrypt(secret);
-				const entry = { key, timestamp, encrypted };
-				nedb.insert(entry, function (err, doc) {
-					if (err) {
-						if (isDuplicateKeyError(err) && attempt < MAX_INSERT_RETRIES) {
-							return insertSecretWithRetry(attempt + 1);
-						}
-						console.log(err);
-						res.status(500);
-						return res.send('Unexpected server error.');
-					}
-					url = buildShareUrl(req, cryptor.getId());
-					return res.render('index', { url: url, secret: secret, error: undefined, found: false });
-				});
-			};
-			insertSecretWithRetry(1);
-		// parameter 'key' is deprecated, remove related code after 01.01.2025
-		} else if (req.query.key || req.body.id || req.query.id) {
-			let id = req.query.key;
-			if (!id) id = req.query.id;
-			if (!id) id = req.body.id;
-
-			const crypt = cf.createFromId(id);
-
-			if (!crypt.validateId(id)) {
-				res.status(422);
-				return res.send('Invalid argument.');
-			} else {
-
-				const key = crypt.parseKey(id);
-				
-				nedb.findOne({ key, consumed: { $ne: true } }, function (err, doc) {
-					if (err) {
-						res.render('index', { url: url, secret: false, error: ERR_NO_SUCH_ENTRY, found: false });
-					} else {
-						try {
-							if (doc && doc.encrypted && req.body.show) {
-								// Atomically claim the secret before decrypting to enforce read-once semantics.
-								nedb.update(
-									{ key, consumed: { $ne: true } },
-									{ $set: { consumed: true, consumedAt: new Date().getTime() } },
-									{ returnUpdatedDocs: true },
-									function (err, numAffected, affectedDoc) {
-										if (err || !numAffected || !affectedDoc || !affectedDoc.encrypted) {
-											return res.render('index', { url: url, secret: false, error: ERR_NO_SUCH_ENTRY, found: false });
-										}
-										try {
-											const decrypted = crypt.decrypt(affectedDoc.encrypted, id);
-											nedb.remove({ key, consumed: true }, function (err, numDeleted) {
-												nedb.compactDatafile();
-											});
-											return res.render('index', { url: url, secret: decrypted, error: undefined, found: true });
-										} catch (e) {
-											return res.render('index', { url: url, secret: false, error: ERR_NO_SUCH_ENTRY, found: false });
-										}
-									}
-								);
-							} else if (doc && doc.encrypted) {
-								res.render('index', { url: url, secret: false, error: undefined, found: true, id: id });
-							} else {
-								res.render('index', { url: url, secret: false, error: ERR_NO_SUCH_ENTRY, found: false });
-							}
-						} catch (e) {
-							res.render('index', { url: url, secret: false, error: ERR_NO_SUCH_ENTRY, found: false });
-						}
-					}
-				});
+			// `key` is the deprecated name of `id`, kept so old links keep working.
+			const rawId = query.key ?? query.id ?? body.id;
+			if (rawId !== undefined) {
+				const id = str(rawId);
+				if (id === undefined) return invalidArgument(res);
+				return await handleId(req, res, id);
 			}
-		} else {
-			res.render('index', { url: url, secret: encrypted, error: undefined, found: false });
+
+			return render(res);
+		} catch (err) {
+			logger.error('request_failed', err);
+			if (!res.headersSent) return serverError(res);
 		}
-	} catch (err) {
-		console.log(err);
-		res.status(500);
-		res.send('Unexpected server error.');
-	}
-
-};
-
-
-
-class CryptorFactory {
-	V2_ID_LENGTH = CryptorV2.ID_LENGTH;
-	V3_ID_LENGTH = CryptorV3.ID_LENGTH;
-
-	createFromId(id) {
-		switch (id.length) {
-			case this.V2_ID_LENGTH:
-				return new CryptorV2();
-			case this.V3_ID_LENGTH:
-				return new CryptorV3();
-			default:
-				return new CryptorV3();
-		}
-	}
-
-	createCurrent() {
-		return new CryptorV3();
-	}
-
+	};
 }
 
-class Cryptor {
-
-	KEY_LENGTH = 8;
-
-	key = null;
-
-	encrypt( message ) {
-		throw new Error('This method must be implemented by concrete classes.');
-	}
-
-	decrypt( message, key ) {
-		throw new Error('This method must be implemented by concrete classes.');
-	}
-
-	getId( id ) {
-		throw new Error('This method must be implemented by concrete classes.');
-	}
-
-	validateId( id ) {
-		throw new Error('This method must be implemented by concrete classes.');
-	}
-
-	parseKey(id) {
-		return id.substr(0, this.KEY_LENGTH);
-	}
-
-	createKey() {
-		this.key = this.uid(this.KEY_LENGTH);
-		return this.key;
-	}
-	
-	uid(len) {
-		return base62.encode(crypto.randomBytes(len)).slice(0, len);
-	}
-
-}
-
-class CryptorV2 extends Cryptor {
-
-	static KEY_LENGTH = 8;
-	static PASSWORD_LENGTH = 32;
-	static IV_LENGTH = 16;
-	static SALT_LENGTH = 16;
-	static ID_LENGTH = this.KEY_LENGTH + this.PASSWORD_LENGTH + this.IV_LENGTH + this.SALT_LENGTH;
-	CIPHER_ALGORITHM = "aes-256-cbc"
-
-	password = null;
-	iV = null;
-	salt = null;
-
-	constructor() {
-		super();
-		this.KEY_LENGTH = CryptorV2.KEY_LENGTH;
-	}
-
-	encrypt( message ) {
-		// store in members to be used later to create the parameter 'id'
-		this.password  = Buffer.from(this.uid(CryptorV2.PASSWORD_LENGTH)).subarray(0, 32);
-		this.iV = Buffer.from(this.uid(CryptorV2.IV_LENGTH)).subarray(0, 16);
-		this.salt = Buffer.from(this.uid(CryptorV2.SALT_LENGTH)).subarray(0, 16);
-
-		const passKey = crypto.scryptSync(this.password, this.salt, 32);
-		const cipher = crypto.createCipheriv(this.CIPHER_ALGORITHM, passKey, this.iV);
-		return cipher.update(message, 'utf8', 'hex') + cipher.final('hex');
-	}
-
-	decrypt(message, id ) {
-		const baseBuf = Buffer.from(id);
-		const password = baseBuf.subarray(CryptorV2.KEY_LENGTH, CryptorV2.KEY_LENGTH + CryptorV2.PASSWORD_LENGTH)
-		const iV = baseBuf.subarray(CryptorV2.KEY_LENGTH + CryptorV2.PASSWORD_LENGTH, CryptorV2.KEY_LENGTH + CryptorV2.PASSWORD_LENGTH + CryptorV2.IV_LENGTH)
-		const salt = baseBuf.subarray(CryptorV2.KEY_LENGTH + CryptorV2.PASSWORD_LENGTH + CryptorV2.IV_LENGTH, CryptorV2.KEY_LENGTH + CryptorV2.PASSWORD_LENGTH + CryptorV2.IV_LENGTH + CryptorV2.SALT_LENGTH)
-
-		const passKey = crypto.scryptSync(password, salt, 32);
-		const decipher = crypto.createDecipheriv(this.CIPHER_ALGORITHM, passKey, iV);
-		return decipher.update(message, 'hex', 'utf8') + decipher.final('utf8');
-	}
-
-	getId() {
-		return this.key.toString() + this.password.toString() + this.iV.toString() + this.salt.toString();
-	}
-
-	validateId(id) {
-		return id.length == CryptorV2.ID_LENGTH && id.match(/^[a-zA-Z0-9]+$/);
-	}
-
-}
-
-class CryptorV3 extends Cryptor {
-
-	static KEY_LENGTH = 8;
-	static PASSWORD_LENGTH = 32;
-	static IV_LENGTH = 12;
-	static SALT_LENGTH = 16;
-	static TAG_LENGTH = 16;
-	static ID_LENGTH = this.KEY_LENGTH + this.PASSWORD_LENGTH + this.IV_LENGTH + this.SALT_LENGTH;
-	CIPHER_ALGORITHM = "aes-256-gcm"
-
-	password = null;
-	iV = null;
-	salt = null;
-
-	constructor() {
-		super();
-		this.KEY_LENGTH = CryptorV3.KEY_LENGTH;
-	}
-
-	encrypt(message) {
-		// store in members to be used later to create the parameter 'id'
-		this.password = Buffer.from(this.uid(CryptorV3.PASSWORD_LENGTH)).subarray(0, 32);
-		this.iV = Buffer.from(this.uid(CryptorV3.IV_LENGTH)).subarray(0, 12);
-		this.salt = Buffer.from(this.uid(CryptorV3.SALT_LENGTH)).subarray(0, 16);
-
-		const passKey = crypto.scryptSync(this.password, this.salt, 32);
-		const cipher = crypto.createCipheriv(this.CIPHER_ALGORITHM, passKey, this.iV);
-		const cipherHex = cipher.update(message, 'utf8', 'hex') + cipher.final('hex');
-		const authTagHex = cipher.getAuthTag().toString('hex');
-		return `${cipherHex}:${authTagHex}`;
-	}
-
-	decrypt(message, id) {
-		const baseBuf = Buffer.from(id);
-		const password = baseBuf.subarray(CryptorV3.KEY_LENGTH, CryptorV3.KEY_LENGTH + CryptorV3.PASSWORD_LENGTH);
-		const iV = baseBuf.subarray(CryptorV3.KEY_LENGTH + CryptorV3.PASSWORD_LENGTH, CryptorV3.KEY_LENGTH + CryptorV3.PASSWORD_LENGTH + CryptorV3.IV_LENGTH);
-		const salt = baseBuf.subarray(CryptorV3.KEY_LENGTH + CryptorV3.PASSWORD_LENGTH + CryptorV3.IV_LENGTH, CryptorV3.KEY_LENGTH + CryptorV3.PASSWORD_LENGTH + CryptorV3.IV_LENGTH + CryptorV3.SALT_LENGTH);
-
-		const separatorIdx = message.lastIndexOf(':');
-		if (separatorIdx < 1 || separatorIdx >= message.length - 1) {
-			throw new Error('Invalid encrypted payload format.');
-		}
-		const cipherHex = message.slice(0, separatorIdx);
-		const authTagHex = message.slice(separatorIdx + 1);
-		if (authTagHex.length !== CryptorV3.TAG_LENGTH * 2 || !authTagHex.match(/^[a-f0-9]+$/i)) {
-			throw new Error('Invalid authentication tag format.');
-		}
-
-		const passKey = crypto.scryptSync(password, salt, 32);
-		const decipher = crypto.createDecipheriv(this.CIPHER_ALGORITHM, passKey, iV);
-		decipher.setAuthTag(Buffer.from(authTagHex, 'hex'));
-		return decipher.update(cipherHex, 'hex', 'utf8') + decipher.final('utf8');
-	}
-
-	getId() {
-		return this.key.toString() + this.password.toString() + this.iV.toString() + this.salt.toString();
-	}
-
-	validateId(id) {
-		return id.length == CryptorV3.ID_LENGTH && id.match(/^[a-zA-Z0-9]+$/);
-	}
-
-}
-
-exports.CryptorFactory = CryptorFactory;
-exports.CryptorV2 = CryptorV2;
-exports.CryptorV3 = CryptorV3;
+module.exports = { createIndexHandler };
