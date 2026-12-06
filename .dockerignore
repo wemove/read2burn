@@ -1,0 +1,13 @@
+# Never bake local data (secrets DB, migration state) or dev artifacts into the image
+.git
+.github
+.agents
+.claude
+node_modules
+data
+umzug.json
+test
+*.log
+.env
+.env.*
+AGENTS.md

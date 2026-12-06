@@ -20,6 +20,8 @@
   "description": "A tool for communicating secret information.",
   "main": "app.js",
   "scripts": {
+    "start": "node app.js",
+    "migrate": "node scripts/migrate.js",
     "test": "node --test test/*.test.js"
   },
   "devDependencies": {},
